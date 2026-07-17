@@ -1,0 +1,330 @@
+  Postgresql Cheatsheet
+
+**. Debezium: 
+
+Replication Guide¶
+Replicate from Postgres to Snowflake¶
+DBzdocker_mod3 prod  
+  
+$ ./dbzpipe session clear all  
+$ ./dbzpipe service use <resource_name> sdn_list_prod  
+$ ./dbzpipe session get ←to ensure you are connected to r
+
+$ ./dbzpipe source connector diff  
+$ ./dbzpipe sink connector diff  
+$ ./dbzpipe connectors list sources←   
+$ ./dbzpipe pipeline snapshot connectors delete sources  
+Open a screen session and execute the command below: (whenever you start a screen session and exit the docker mode for any reason, always check/confirm your service is still selected using the “./dbzpipe session get” command.)  
+$ ./dbzpipe pipeline build all
+
+
+Replicate from Kafka Topic to Snowflake¶
+$./dbzpipe session clear all
+$./dbzpipe service use ondk_odc
+$./dbzpipe session get
+$./dbzpipe source connector diff
+$./dbzpipe sink connector diff
+$./dbzpipe pipeline snapshot connectors delete sources
+
+
+
+
+**. Postgresql: 
+
+
+
+
+(1). Tra - query the transaction age, and state change:
+SELECT
+    now() - xact_start AS age,
+    usename AS "who/what",
+    pid,
+    state,
+    now() - state_change AS state_age
+FROM pg_stat_activity
+WHERE state = 'active'
+ORDER BY age DESC;
+
+
+(2). Query the autovacuum:
+SELECT
+    now() - xact_start AS age,
+    query,
+    pid,
+    '' AS flag
+FROM pg_stat_activity
+WHERE query LIKE 'autovacuum:%'
+ORDER BY age DESC;
+
+
+
+(3). ????
+
+
+
+(4). 
+
+SELECT
+    age(c.relfrozenxid) / 1000000 AS age_m,
+    n.nspname || '.' || c.relname AS relname,
+    c.relkind,
+    r.rolname AS relowner,
+    c.relpersistence,
+    CASE
+        WHEN age(c.relfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric > 0.95 THEN '!'
+        ELSE ''
+    END AS flag,
+    -- toast_for: if this is a toast table, show which table it belongs to
+    CASE
+        WHEN c.relkind = 't' THEN
+            (SELECT n2.nspname || '.' || c2.relname
+             FROM pg_class c2
+             JOIN pg_namespace n2 ON c2.relnamespace = n2.oid
+             WHERE c2.reltoastrelid = c.oid)
+        ELSE ''
+    END AS toast_for
+FROM pg_class c
+JOIN pg_namespace n ON c.relnamespace = n.oid
+JOIN pg_roles r ON c.relowner = r.oid
+WHERE c.relkind IN ('r', 't')       -- regular tables and toast tables
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND c.relpersistence = 'p'        -- permanent tables only 
+ORDER BY age(c.relfrozenxid) DESC
+LIMIT 40;
+
+Claude responded: Here's a comprehensive monitoring query set, ordered from most critical to most detailed:
+Here's a comprehensive monitoring query set, ordered from most critical to most detailed:
+1. Database-Level Age — The Top-Line Number
+sql
+-- This is the single most important number. 
+-- Hard limit is ~2.1B. PostgreSQL shuts down writes well before that.
+SELECT
+    datname,
+    age(datfrozenxid) AS db_xid_age,
+    round(age(datfrozenxid) / 2100000000.0 * 100, 2) AS pct_of_hard_limit,
+    round(age(datfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) AS pct_of_autovacuum_limit
+FROM pg_database
+ORDER BY age(datfrozenxid) DESC;
+
+2. Worst Offender Tables — What Needs Freezing Most
+sql
+SELECT
+    n.nspname || '.' || c.relname AS table_name,
+    age(c.relfrozenxid) AS table_xid_age,
+    round(age(c.relfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) AS pct_of_limit,
+    pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size,
+    last_autovacuum,
+    last_vacuum
+FROM pg_class c
+JOIN pg_namespace n ON c.relnamespace = n.oid
+JOIN pg_stat_user_tables s ON c.oid = s.relid
+WHERE c.relkind = 'r'
+ORDER BY age(c.relfrozenxid) DESC
+LIMIT 20;
+
+3. Transactions Blocking Vacuum — The xmin Horizon
+sql
+-- The oldest backend_xmin is the dam holding back all vacuum progress
+SELECT
+    pid,
+    usename,
+    application_name,
+    client_addr,
+    backend_xmin,
+    age(backend_xmin) AS xmin_age,
+    now() - xact_start AS duration,
+    state,
+    left(query, 150) AS query_snippet
+FROM pg_stat_activity
+WHERE backend_xmin IS NOT NULL
+ORDER BY age(backend_xmin) DESC
+LIMIT 10;
+
+4. Replication Slots — A Hidden but Common Blocker
+sql
+-- A lagging replication slot can silently block vacuum indefinitely
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    age(xmin) AS xmin_age,
+    age(catalog_xmin) AS catalog_xmin_age,
+    round(age(xmin) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) AS pct_of_limit
+FROM pg_replication_slots
+ORDER BY age(xmin) DESC;
+
+5. Active Vacuum Progress — What Is Autovacuum Doing Right Now
+sql
+SELECT
+    p.pid,
+    p.relid::regclass AS table_name,
+    p.phase,
+    p.heap_blks_total,
+    p.heap_blks_scanned,
+    p.heap_blks_vacuumed,
+    round(p.heap_blks_scanned::numeric / nullif(p.heap_blks_total, 0) * 100, 1) AS pct_scanned,
+    round(p.heap_blks_vacuumed::numeric / nullif(p.heap_blks_total, 0) * 100, 1) AS pct_vacuumed,
+    p.index_vacuum_count,
+    p.num_dead_tuples,
+    now() - a.xact_start AS duration
+FROM pg_stat_progress_vacuum p
+JOIN pg_stat_activity a ON p.pid = a.pid;
+
+6. Freeze Settings — Know Your Thresholds
+sql
+SELECT
+    current_setting('autovacuum_freeze_max_age') AS freeze_max_age,
+    current_setting('vacuum_freeze_min_age') AS freeze_min_age,
+    current_setting('vacuum_freeze_table_age') AS freeze_table_age,
+    current_setting('autovacuum_max_workers') AS max_workers;
+
+
+7. Combined Emergency Dashboard — Single Query Summary
+SELECT
+    'DATABASE AGE' AS check_type,
+    datname AS object_name,
+    age(datfrozenxid)::text AS xid_age,
+    round(age(datfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2)::text || '%' AS pct_autovac_limit,
+    CASE
+        WHEN age(datfrozenxid) > 1800000000 THEN 'HARD LIMIT CRITICAL'
+        WHEN round(age(datfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) > 95 THEN 'AUTOVAC CRITICAL'
+        WHEN round(age(datfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) > 80 THEN 'AUTOVAC WARNING'
+        WHEN round(age(datfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) > 60 THEN 'ELEVATED'
+        ELSE 'OK'
+    END AS status
+FROM pg_database
+WHERE datname = current_database()
+
+UNION ALL
+
+SELECT * FROM (
+    SELECT
+        'OLDEST TABLE',
+        n.nspname || '.' || c.relname,
+        age(c.relfrozenxid)::text,
+        round(age(c.relfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2)::text || '%',
+        CASE
+            WHEN age(c.relfrozenxid) > 1800000000 THEN 'HARD LIMIT CRITICAL'
+            WHEN round(age(c.relfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) > 95 THEN 'AUTOVAC CRITICAL'
+            WHEN round(age(c.relfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) > 80 THEN 'AUTOVAC WARNING'
+            WHEN round(age(c.relfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) > 60 THEN 'ELEVATED'
+            ELSE 'OK'
+        END
+    FROM pg_class c
+    JOIN pg_namespace n ON c.relnamespace = n.oid
+    WHERE c.relkind = 'r'
+    ORDER BY age(c.relfrozenxid) DESC
+    LIMIT 1
+) t
+
+UNION ALL
+
+SELECT * FROM (
+    SELECT
+        'OLDEST XMIN BLOCKER',
+        usename || ' (pid ' || pid::text || ')',
+        age(backend_xmin)::text,
+        round(age(backend_xmin) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2)::text || '%',
+        CASE
+            WHEN age(backend_xmin) > 1800000000 THEN 'HARD LIMIT CRITICAL'
+            WHEN round(age(backend_xmin) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) > 95 THEN 'AUTOVAC CRITICAL'
+            WHEN round(age(backend_xmin) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) > 80 THEN 'AUTOVAC WARNING'
+            WHEN round(age(backend_xmin) / current_setting('autovacuum_freeze_max_age')::numeric * 100, 2) > 60 THEN 'ELEVATED'
+            ELSE 'OK'
+        END
+    FROM pg_stat_activity
+    WHERE backend_xmin IS NOT NULL
+    ORDER BY age(backend_xmin) DESC
+    LIMIT 1
+) t
+
+UNION ALL
+
+SELECT
+    'AUTOVAC WORKERS ACTIVE',
+    count(*)::text || ' of ' || current_setting('autovacuum_max_workers') || ' workers busy',
+    null,
+    null,
+    CASE WHEN count(*) = 0 THEN 'WARNING - NONE RUNNING' ELSE 'OK' END
+FROM pg_stat_progress_vacuum;
+
+
+5). 
+SELECT 
+usename AS username, 
+now() - min(backend_start) AS ago, 
+state 
+FROM pg_stat_activity 
+WHERE backend_start IS NOT NULL 
+GROUP BY usename, state 
+ORDER BY min(backend_start) 
+LIMIT 50;
+
+
+6). 
+SELECT
+    datname,
+    pg_size_pretty(pg_database_size(datname)) AS size,
+    age(datfrozenxid) AS age
+FROM pg_database
+ORDER BY age(datfrozenxid) DESC;
+  datname  |  size   |    age    
+-----------+---------+-----------
+ staging   | 110 TB  | 593114559
+ template1 | 8261 kB | 512767488
+ postgres  | 109 MB  | 512767488
+ template0 | 7709 kB | 433384560
+(4 rows)
+
+
+
+****Vm postgresql db list:
+
+curl --silent https://pg-cluster-registry.enova.com/query
+
+###### retool_nhu MD5 password;
+postgres=# select * from pg_authid where rolname like 'retool_nhu';
+ rolname | rolsuper | rolinherit | rolcreaterole | rolcreatedb | rolcanlogin | rolreplication | rolbypassrls | rolconnlimit |      rolpassword      | rolvaliduntil 
+------------+----------+------------+---------------+-------------+-------------+----------------+--------------+--------------+-------------------------------------+---------------
+ retool_nhu | f    | t     | f      | f     | t     | f       | f      |      5 | md5ee860428aaf7c608395c96353d3a8114 | 
+(1 row)
+
+
+#######Subscriptions tables status:
+SELECT s.subpublications AS pubname,
+       s.subconninfo,
+       s.subname AS subscription_name,
+       c.relnamespace::regnamespace::text as table_schema,
+       c.relname as table_name,
+       rel.srsublsn,
+       CASE rel.srsubstate
+         WHEN 'i' THEN 'initialized'
+         WHEN 'd' THEN 'copying'
+         WHEN 's' THEN 'synchronized'
+         WHEN 'r' THEN 'ready'
+       END as state,
+       c.reltuples::bigint AS estimated_row_count
+FROM pg_catalog.pg_subscription s
+JOIN pg_catalog.pg_subscription_rel rel ON rel.srsubid = s.oid
+JOIN pg_catalog.pg_class c ON c.oid = rel.srrelid;
+
+
+####################### Query on Subscripter to find out the subscriber's process :
+SELECT
+    ss.subname,
+    ss.pid,
+    ss.relid::regclass AS relation,
+    a.state,
+    a.wait_event_type,
+    a.wait_event,
+    a.xact_start,
+    now() - a.xact_start AS xact_age,
+    ss.received_lsn,
+    ss.latest_end_lsn,
+    ss.latest_end_time,
+    now() - ss.latest_end_time AS latest_end_delay
+FROM pg_stat_subscription ss
+LEFT JOIN pg_stat_activity a
+  ON a.pid = ss.pid
+WHERE ss.subname = 'subs_nc_queues';
+
